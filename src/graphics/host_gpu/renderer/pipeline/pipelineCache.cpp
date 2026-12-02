@@ -27,13 +27,18 @@
 #include <atomic>
 #include <cctype>
 #include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <cstring>
 #include <fmt/format.h>
 #include <limits>
+#include <memory>
+#include <mutex>
 #include <ranges>
 #include <span>
 #include <spirv-tools/libspirv.hpp>
+#include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 #include <xxhash.h>
@@ -43,6 +48,31 @@ namespace Libs::Graphics {
 namespace {
 
 constexpr auto DriverCacheSaveInterval = std::chrono::minutes {1};
+// A graphics pipeline the driver has not created by then has its draws skipped until it is done,
+// so that a driver stuck compiling one pipeline does not stall the guest GPU. Creations past the
+// warning threshold are reported.
+constexpr auto PipelineCreateTimeout = std::chrono::seconds {5};
+constexpr auto PipelineCreateWarning = std::chrono::seconds {2};
+
+// The stage modules as their dump files name them: STAGE_<shader hash>_<module id>.
+std::string DescribeStages(const std::array<const ShaderModule*, 4>& stages) {
+	std::string out;
+	for (const auto* stage: stages) {
+		if (stage == nullptr) {
+			continue;
+		}
+		if (!out.empty()) {
+			out += ' ';
+		}
+		out += fmt::format("{}_{:016x}_{:016x}", ShaderRecompiler::StageName(stage->info.stage),
+		                   stage->info.shader_hash, stage->id);
+	}
+	return out;
+}
+
+double SecondsSince(std::chrono::steady_clock::time_point start) {
+	return std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+}
 
 uint8_t RemapSourceAlphaFactor(uint8_t factor) {
 	switch (static_cast<Prospero::BlendFactor>(factor)) {
@@ -403,6 +433,24 @@ PipelineCache::PipelineCache(GraphicContext&                         graphics,
 	WarmUp(shader_store);
 }
 
+// A graphics pipeline created on its own thread, so that the renderer can stop waiting for it.
+struct PipelineCache::PendingPipeline {
+	std::mutex                            mutex;
+	std::condition_variable               done_cond;
+	bool                                  done = false;
+	// Set once the creating thread no longer reads the stage modules.
+	std::atomic_bool                      driver_call_started = false;
+	Pipeline                              pipeline;
+	std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
+	std::string                           stages;
+	uint64_t                              skipped_draws = 0;
+
+	bool IsDone() {
+		std::lock_guard lock(mutex);
+		return done;
+	}
+};
+
 PipelineCache::~PipelineCache() {
 	Save();
 	auto destroy = [this](const auto& pipelines) {
@@ -414,6 +462,21 @@ PipelineCache::~PipelineCache() {
 	};
 	destroy(m_graphics_pipelines);
 	destroy(m_compute_pipelines);
+	bool creating = false;
+	for (const auto& state: m_pending_pipelines | std::views::values) {
+		if (!state->IsDone()) {
+			// The driver may still be in the creation call.
+			creating = true;
+			continue;
+		}
+		m_graphics.device.destroyPipeline(state->pipeline.pipeline, nullptr);
+		m_graphics.device.destroyPipelineLayout(state->pipeline.pipeline_layout, nullptr);
+		m_graphics.device.destroyDescriptorSetLayout(state->pipeline.descriptor_set_layout, nullptr);
+	}
+	if (creating) {
+		// The driver may still read the stage modules and the cache it compiles with.
+		return;
+	}
 	for (const auto& program: m_program_cache | std::views::values) {
 		for (const auto& module: program.modules) {
 			m_graphics.device.destroyShaderModule(module.module, nullptr);
@@ -992,6 +1055,21 @@ PipelineCache::Pipeline& PipelineCache::GetGraphicsPipeline(const CommandBuffer&
 		}
 	}
 
+	if (const auto pending = m_pending_pipelines.find(key); pending != m_pending_pipelines.end()) {
+		auto& creation = *pending->second;
+		if (!creation.IsDone()) {
+			creation.skipped_draws++;
+			return m_skipped_pipeline;
+		}
+		PipelineCacheLog("Pipeline creation finished late after {:.1f} s ({} draws skipped): {}",
+		                 SecondsSince(creation.start), creation.skipped_draws, creation.stages);
+		auto& pipeline = m_graphics_pipelines.emplace(key, creation.pipeline).first->second;
+		m_pending_pipelines.erase(pending);
+		StorePipeline(key);
+		CheckpointDriverCache();
+		return pipeline;
+	}
+
 	auto [iter, inserted] = m_graphics_pipelines.try_emplace(key);
 	auto& pipeline        = iter->second;
 	if (!inserted) {
@@ -1005,11 +1083,57 @@ PipelineCache::Pipeline& PipelineCache::GetGraphicsPipeline(const CommandBuffer&
 		}
 	}
 
+	auto creation    = std::make_shared<PendingPipeline>();
+	creation->stages = DescribeStages(stages);
+	LOGF("Pipeline create begin: %s\n", creation->stages.c_str());
+	bool finished = false;
 	{
 		Common::DebugCounters::ScopedTimer timer(Common::DebugCounters::Counter::PipelinesCreated,
 		                                         Common::DebugCounters::Counter::PipelineCreateNs,
 		                                         Common::DebugCounters::Peak::PipelineCreateNs);
-		CreatePipelineInternal(m_graphics, pipeline, key, stages, m_driver_cache);
+		// The thread holds copies of the key and the shared creation; the stage modules outlive the
+		// cache's use of them, and it stops reading them before a driver call that may never return.
+		std::thread([creation, &graphics = m_graphics, key, stages, driver_cache = m_driver_cache] {
+			Pipeline created;
+			CreatePipelineInternal(graphics, created, key, stages, driver_cache,
+			                       &creation->driver_call_started);
+			std::lock_guard lock(creation->mutex);
+			creation->pipeline = created;
+			creation->done     = true;
+			creation->done_cond.notify_all();
+		}).detach();
+
+		std::unique_lock lock(creation->mutex);
+		const auto       deadline = creation->start + PipelineCreateTimeout;
+		while (!creation->done) {
+			if (std::chrono::steady_clock::now() < deadline) {
+				creation->done_cond.wait_until(lock, deadline);
+				continue;
+			}
+			// Past the deadline, still wait for the thread to finish with the stage modules.
+			if (creation->driver_call_started.load(std::memory_order_acquire)) {
+				break;
+			}
+			creation->done_cond.wait_for(lock, std::chrono::milliseconds {10});
+		}
+		finished = creation->done;
+		if (finished) {
+			pipeline = creation->pipeline;
+		}
+	}
+
+	const auto elapsed = SecondsSince(creation->start);
+	if (!finished) {
+		PipelineCacheLog("Pipeline creation still running after {:.1f} s; skipping its draws "
+		                 "until the driver finishes: {}",
+		                 elapsed, creation->stages);
+		m_graphics_pipelines.erase(iter);
+		m_pending_pipelines.emplace(key, std::move(creation));
+		return m_skipped_pipeline;
+	}
+	LOGF("Pipeline create end: %.3f s %s\n", elapsed, creation->stages.c_str());
+	if (elapsed >= std::chrono::duration<double>(PipelineCreateWarning).count()) {
+		PipelineCacheLog("Slow pipeline creation: {:.1f} s: {}", elapsed, creation->stages);
 	}
 	StorePipeline(key);
 	CheckpointDriverCache();

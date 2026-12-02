@@ -14,6 +14,7 @@
 #include "graphics/shader/rectListShader.h"
 #include "graphics/shader/shader.h"
 
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstddef>
@@ -204,6 +205,8 @@ public:
 	const ShaderModule* GetComputeProgram(const HW::ComputeShaderInfo& regs,
 	                                      ShaderComputeInputInfo&      input_info);
 
+	// A pipeline whose creation outlasts PipelineCreateTimeout comes back without a vk::Pipeline,
+	// and the draw is skipped until the driver finishes it.
 	Pipeline& GetGraphicsPipeline(const CommandBuffer& command, const DrawRenderState& state,
 	                              const DrawTargets& targets);
 	Pipeline& GetComputePipeline(const ShaderComputeInputInfo& input_info);
@@ -259,6 +262,12 @@ private:
 	std::unordered_map<GraphicsPipelineKey, Pipeline, GraphicsPipelineKeyHash> m_graphics_pipelines;
 	std::unordered_map<uint64_t, Pipeline>                                     m_compute_pipelines;
 	std::unordered_map<uint64_t, ShaderTessellationInputInfo>                  m_tess_layouts;
+	// Graphics pipelines the driver is still creating after PipelineCreateTimeout.
+	struct PendingPipeline;
+	std::unordered_map<GraphicsPipelineKey, std::shared_ptr<PendingPipeline>,
+	                   GraphicsPipelineKeyHash>
+	         m_pending_pipelines;
+	Pipeline m_skipped_pipeline;
 	// Records everything first created if a shader store is open, and writes the driver cache.
 	ShaderStoreWriter m_store;
 
@@ -294,11 +303,13 @@ std::filesystem::path ShaderStorePath();
 // Host capabilities that change the emitted SPIR-V.
 ShaderRecompiler::Spirv::Profile SpirvProfile(const GraphicContext& graphics);
 
-// Stages are indexed like GraphicsPipelineKey::stage_ids.
+// Stages are indexed like GraphicsPipelineKey::stage_ids. `driver_call_started`, when given, is
+// set once the stages are no longer read, just before the driver compiles the pipeline.
 void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& pipeline,
                             const GraphicsPipelineKey&                 key,
                             const std::array<const ShaderModule*, 4>& stages,
-                            vk::PipelineCache                          driver_cache);
+                            vk::PipelineCache                          driver_cache,
+                            std::atomic_bool* driver_call_started = nullptr);
 void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& pipeline,
                             const ShaderModule& module, vk::PipelineCache driver_cache);
 

@@ -270,6 +270,7 @@ public:
 	VideoOutConfig* Get(int handle);
 	VideoOutConfig* GetByLabel(const uint64_t* label);
 	int             SetFlipMaster(int slave_handle, int master_handle);
+	int             ClearFlipMaster(int slave_handle);
 
 	FlipQueue&               GetFlipQueue() { return m_flip_queue; }
 	Graphics::RenderContext& Renderer() const noexcept { return m_renderer; }
@@ -768,6 +769,29 @@ int VideoOutDriver::Impl::SetFlipMaster(int slave_handle, int master_handle) {
 	return OK;
 }
 
+int VideoOutDriver::Impl::ClearFlipMaster(int slave_handle) {
+	Common::LockGuard lock(m_mutex);
+	if (!IsOpenedLocked(slave_handle)) {
+		return VIDEO_OUT_ERROR_INVALID_HANDLE;
+	}
+	auto&           slave  = m_video_out_ctx[slave_handle];
+	VideoOutConfig* master = nullptr;
+	{
+		Common::LockGuard slave_lock(slave.mutex);
+		if (slave.master == nullptr) {
+			return OK;
+		}
+		if (slave.flip_status.flipPendingNum != 0) {
+			return VIDEO_OUT_ERROR_RESOURCE_BUSY;
+		}
+		master       = slave.master;
+		slave.master = nullptr;
+	}
+	Common::LockGuard master_lock(master->mutex);
+	master->slave_count--;
+	return OK;
+}
+
 void VideoOutDriver::Impl::VblankBegin() {
 	Common::LockGuard lock(m_mutex);
 
@@ -1195,6 +1219,11 @@ bool FlipQueue::Flip() {
 KYTY_SYSV_ABI int VideoOutSetFlipMaster(int slave_handle, int master_handle) {
 	PRINT_NAME();
 	return DriverState().SetFlipMaster(slave_handle, master_handle);
+}
+
+KYTY_SYSV_ABI int VideoOutClearFlipMaster(int slave_handle) {
+	PRINT_NAME();
+	return DriverState().ClearFlipMaster(slave_handle);
 }
 
 KYTY_SYSV_ABI void VideoOutAddBufferAttributeOption(VideoOutBufferAttribute2* attribute,
